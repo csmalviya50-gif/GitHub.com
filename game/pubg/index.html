@@ -57,7 +57,7 @@
 // ---------- CONFIG ----------
 const WORLD = 3000;               // map size (px)
 const BOTS = 29;                  // number of AI opponents
-const ITEM_COUNT = 160;           // loot spawned at start
+const ITEM_COUNT = 220;           // loot spawned at start
 const OBSTACLE_COUNT = 90;        // rocks / buildings
 const PLAYER_SPEED = 230;         // px per second
 const BOT_SPEED = 150;
@@ -133,16 +133,20 @@ const isTouch = matchMedia("(pointer: coarse)").matches || "ontouchstart" in win
 const joy = { active: false, id: null, ox: 0, oy: 0, x: 0, y: 0 };   // left-side joystick
 const touchAim = { id: null, active: false, angle: 0 };               // right-side aim + fire
 
-function freeSpot(r) {
+// Find a spawn spot that is not inside an obstacle. If `from` is given,
+// the spot must also be at least `minFrom` px away from it.
+function freeSpot(r, from = null, minFrom = 0) {
   for (let i = 0; i < 500; i++) {
     const x = rand(r + 50, WORLD - r - 50), y = rand(r + 50, WORLD - r - 50);
+    if (from && Math.hypot(x - from.x, y - from.y) < minFrom) continue;
     if (!obstacles.some(o => circleHitsRect(x, y, r + 4, o))) return { x, y };
   }
   return { x: WORLD / 2, y: WORLD / 2 };
 }
 
-function makeEntity(isPlayer, name) {
-  const p = freeSpot(16);
+function makeEntity(isPlayer, name, from = null) {
+  // Bots spawn at least 350px away from the player so nobody starts in a firefight.
+  const p = freeSpot(16, from, 350);
   const e = {
     x: p.x, y: p.y, r: 16, hp: 100, alive: true, isPlayer, name,
     weapon: "pistol", owned: { pistol: true },
@@ -181,7 +185,7 @@ function init() {
   }
   player = makeEntity(true, "You");
   bots = [];
-  for (let i = 0; i < BOTS; i++) bots.push(makeEntity(false, "Bot " + (i + 1)));
+  for (let i = 0; i < BOTS; i++) bots.push(makeEntity(false, "Bot " + (i + 1), player));
   ents = [player, ...bots];
   items = [];
   for (let i = 0; i < ITEM_COUNT; i++) {
@@ -262,30 +266,34 @@ function tickEntity(e, dt) {
 }
 
 // ---------- PLAYER ACTIONS (shared by keyboard and touch buttons) ----------
-function pickup() {
+// Pick up the nearest item within reach. Works for the player and for bots.
+// Returns true if something was picked up.
+function pickup(e = player) {
   let best = -1, bd = 50;
   items.forEach((it, i) => {
-    const d = dist(player, it);
+    if (!e.isPlayer && it.kind === "med") return;   // bots only loot guns and ammo
+    const d = dist(e, it);
     if (d < bd) { bd = d; best = i; }
   });
-  if (best < 0) return;
+  if (best < 0) return false;
   const it = items[best];
   if (it.kind === "med") {
-    if (player.meds >= MAX_MEDS) return;
-    player.meds++;
+    if (e.meds >= MAX_MEDS) return false;
+    e.meds++;
   } else if (it.kind === "ammo") {
-    player.reserve[it.type] += AMMO_PACK;
+    e.reserve[it.type] += AMMO_PACK;
   } else { // gun
     const w = WEAPONS[it.type];
-    if (!player.owned[it.type]) {
-      player.owned[it.type] = true;
-      player.mag[it.type] = w.mag;
-      player.weapon = it.type;
-      player.reloading = 0;
+    if (!e.owned[it.type]) {
+      e.owned[it.type] = true;
+      e.mag[it.type] = w.mag;
+      e.weapon = it.type;
+      e.reloading = 0;
     }
-    player.reserve[it.type] += w.mag;
+    e.reserve[it.type] += w.mag;
   }
   items.splice(best, 1);
+  return true;
 }
 
 function heal() {
@@ -348,7 +356,19 @@ function nearestEnemy(b, maxD) {
 }
 
 function pickBotTarget(b) {
-  // Wander to a random point inside the current zone.
+  // Usually head for nearby loot that is inside the zone...
+  let loot = null, ld = 350;
+  for (const it of items) {
+    if (it.kind === "med") continue;
+    const d = dist(b, it);
+    if (d < ld && dist(it, zone) < zone.r) { ld = d; loot = it; }
+  }
+  if (loot && Math.random() < 0.8) {
+    b.target = { x: loot.x, y: loot.y };
+    b.think = 6;
+    return;
+  }
+  // ...otherwise wander to a random point inside the current zone.
   const a = rand(0, Math.PI * 2), d = zone.r * 0.8 * Math.sqrt(Math.random());
   b.target = { x: zone.x + Math.cos(a) * d, y: zone.y + Math.sin(a) * d };
   b.think = rand(2, 4);
@@ -360,6 +380,7 @@ function botAI(b, dt) {
   const dx = b.target.x - b.x, dy = b.target.y - b.y;
   const d = Math.hypot(dx, dy);
   if (d > 1) moveEntity(b, (dx / d) * BOT_SPEED * dt, (dy / d) * BOT_SPEED * dt);
+  if (pickup(b)) b.target = null;   // grabbed something: choose a new destination next frame
 
   // Bots engage at a shorter range and pause briefly between shots,
   // so a player standing still is not shredded instantly.
@@ -705,7 +726,8 @@ window.__battleRoyale = {
   step(seconds) { for (let t = 0; t < seconds; t += 1 / 60) update(1 / 60); },
   state() {
     return { alive: player.alive, hp: player.hp, aliveCount: aliveCount(),
-             kills: player.kills, over, zoneR: zone.r, phase: zone.phase };
+             kills: player.kills, over, zoneR: zone.r, phase: zone.phase,
+             itemsLeft: items.length, botsArmed: bots.filter(b => b.alive && b.reserve[b.weapon] > 0).length };
   },
 };
 })();
