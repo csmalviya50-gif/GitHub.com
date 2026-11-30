@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -7,7 +9,7 @@ plugins {
 // Copy keystore.properties.example to keystore.properties and fill it in.
 // If that file is missing, release builds are left unsigned.
 val keystorePropsFile = rootProject.file("keystore.properties")
-val keystoreProps = java.util.Properties().apply {
+val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
 }
 
@@ -58,6 +60,12 @@ android {
             assets.srcDirs("../../game/pubg")
         }
     }
+}
+
+// kotlin-stdlib-jdk8 is an empty, deprecated facade since Kotlin 1.8 (its code
+// lives in kotlin-stdlib). Excluding it avoids a dependency that some mirrors lack.
+configurations.all {
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
 }
 
 dependencies {
