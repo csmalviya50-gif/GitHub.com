@@ -2,13 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Battle Royale</title>
 <!--
   BATTLE ROYALE (2D, top-down). Single file, no libraries.
   Open this file in a browser to play.
 
-  Controls:
+  PC controls:
     W A S D      move
     Mouse        aim
     Left click   shoot (hold for auto-fire)
@@ -17,16 +17,39 @@
     Q            use medkit
     1 2 3        switch weapon
 
-  Tunable settings are in the CONFIG block below the <script> tag.
+  Phone controls (shown automatically on touch screens):
+    Left half    drag joystick to move
+    Right half   drag to aim, hold to fire
+    Buttons      R reload, F pickup, Q medkit, 1/2/3 weapon
+
+  Tunable settings are in the CONFIG block inside the <script> tag.
 -->
 <style>
   html, body { margin: 0; height: 100%; background: #1b1b1b; overflow: hidden;
-               font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+               font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+               touch-action: none; -webkit-user-select: none; user-select: none; }
   canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #touch { display: none; position: fixed; inset: 0; touch-action: none; }
+  #btns { position: fixed; right: 16px; bottom: 190px; display: grid;
+          grid-template-columns: repeat(3, 62px); gap: 10px; }
+  #btns button { width: 62px; height: 62px; border-radius: 50%; padding: 0;
+                 border: 2px solid rgba(255,255,255,0.6); background: rgba(0,0,0,0.45);
+                 color: #fff; font: bold 18px system-ui, sans-serif; touch-action: manipulation; }
+  #btns button:active { background: rgba(255,255,255,0.3); }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
+<div id="touch">
+  <div id="btns">
+    <button data-act="reload">R</button>
+    <button data-act="pickup">F</button>
+    <button data-act="heal">Q</button>
+    <button data-act="w1">1</button>
+    <button data-act="w2">2</button>
+    <button data-act="w3">3</button>
+  </div>
+</div>
 <script>
 (() => {
 "use strict";
@@ -83,7 +106,7 @@ function pointInRect(x, y, o) {
 // Push a circle entity out of a rectangle it overlaps.
 function pushOut(e, o) {
   const cx = clamp(e.x, o.x, o.x + o.w), cy = clamp(e.y, o.y, o.y + o.h);
-  let dx = e.x - cx, dy = e.y - cy;
+  const dx = e.x - cx, dy = e.y - cy;
   const d2 = dx * dx + dy * dy;
   if (d2 >= e.r * e.r) return;
   if (d2 === 0) {
@@ -106,6 +129,9 @@ function pushOut(e, o) {
 let obstacles, items, bullets, bots, player, ents, zone, feed, over, placement, clock, cam, mouse, shooting;
 mouse = { x: innerWidth / 2, y: innerHeight / 2 };
 const keys = {};
+const isTouch = matchMedia("(pointer: coarse)").matches || "ontouchstart" in window;
+const joy = { active: false, id: null, ox: 0, oy: 0, x: 0, y: 0 };   // left-side joystick
+const touchAim = { id: null, active: false, angle: 0 };               // right-side aim + fire
 
 function freeSpot(r) {
   for (let i = 0; i < 500; i++) {
@@ -235,7 +261,7 @@ function tickEntity(e, dt) {
   }
 }
 
-// ---------- ITEMS ----------
+// ---------- PLAYER ACTIONS (shared by keyboard and touch buttons) ----------
 function pickup() {
   let best = -1, bd = 50;
   items.forEach((it, i) => {
@@ -260,6 +286,29 @@ function pickup() {
     player.reserve[it.type] += w.mag;
   }
   items.splice(best, 1);
+}
+
+function heal() {
+  if (player.meds > 0 && player.hp < 100) {
+    player.hp = Math.min(100, player.hp + MED_HEAL);
+    player.meds--;
+  }
+}
+
+function switchWeapon(t) {
+  if (t && player.owned[t] && player.weapon !== t) {
+    player.weapon = t;
+    player.reloading = 0;
+  }
+}
+
+function act(a) {
+  if (over) { if (a === "reload") init(); return; }
+  if (!player.alive) return;
+  if (a === "reload") reload(player);
+  else if (a === "pickup") pickup();
+  else if (a === "heal") heal();
+  else if (a[0] === "w") switchWeapon(WEAPON_KEYS[Number(a.slice(1)) - 1]);
 }
 
 // ---------- ZONE ----------
@@ -312,11 +361,17 @@ function botAI(b, dt) {
   const d = Math.hypot(dx, dy);
   if (d > 1) moveEntity(b, (dx / d) * BOT_SPEED * dt, (dy / d) * BOT_SPEED * dt);
 
+  // Bots engage at a shorter range and pause briefly between shots,
+  // so a player standing still is not shredded instantly.
+  b.pause = Math.max(0, (b.pause || 0) - dt);
   const w = WEAPONS[b.weapon];
-  const en = nearestEnemy(b, Math.min(w.range * 0.95, 650));
+  const en = nearestEnemy(b, Math.min(w.range * 0.8, 420));
   if (en) {
-    b.aim = Math.atan2(en.y - b.y, en.x - b.x) + rand(-0.14, 0.14);
-    shoot(b, b.aim);
+    if (b.pause === 0) {
+      b.aim = Math.atan2(en.y - b.y, en.x - b.x) + rand(-0.2, 0.2);
+      shoot(b, b.aim);
+      b.pause = rand(0.25, 0.7);
+    }
   } else if (b.mag[b.weapon] === 0) {
     reload(b);
   }
@@ -327,19 +382,29 @@ function update(dt) {
   if (over) return;
   clock += dt;
 
-  // Player aim: convert mouse screen position to world position.
-  const wx = mouse.x - cv.width / 2 + player.x;
-  const wy = mouse.y - cv.height / 2 + player.y;
-  player.aim = Math.atan2(wy - player.y, wx - player.x);
-
   for (const e of ents) if (e.alive) tickEntity(e, dt);
 
   if (player.alive) {
-    const dx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
-    const dy = (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0);
-    const len = Math.hypot(dx, dy);
-    if (len > 0) moveEntity(player, (dx / len) * PLAYER_SPEED * dt, (dy / len) * PLAYER_SPEED * dt);
-    if (shooting) shoot(player, player.aim);
+    // Aim: touch drag direction (player is always at screen center), else mouse.
+    if (touchAim.active) {
+      player.aim = touchAim.angle;
+    } else {
+      const wx = mouse.x - cv.width / 2 + player.x;
+      const wy = mouse.y - cv.height / 2 + player.y;
+      player.aim = Math.atan2(wy - player.y, wx - player.x);
+    }
+
+    // Move: joystick if touching, else WASD.
+    if (joy.active) {
+      moveEntity(player, joy.x * PLAYER_SPEED * dt, joy.y * PLAYER_SPEED * dt);
+    } else {
+      const dx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+      const dy = (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0);
+      const len = Math.hypot(dx, dy);
+      if (len > 0) moveEntity(player, (dx / len) * PLAYER_SPEED * dt, (dy / len) * PLAYER_SPEED * dt);
+    }
+
+    if (shooting || touchAim.active) shoot(player, player.aim);
     cam.x = player.x;
     cam.y = player.y;
   }
@@ -530,12 +595,14 @@ function drawHUD() {
     ctx.fill();
   }
 
-  // Crosshair
-  ctx.beginPath();
-  ctx.arc(mouse.x, mouse.y, 7, 0, Math.PI * 2);
-  ctx.strokeStyle = "rgba(255,255,255,0.9)";
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  // Crosshair (PC only; on phones the aim is the finger direction)
+  if (!isTouch) {
+    ctx.beginPath();
+    ctx.arc(mouse.x, mouse.y, 7, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
 
   // End screen
   if (over) {
@@ -543,13 +610,13 @@ function drawHUD() {
     ctx.fillRect(0, 0, W, H);
     ctx.textAlign = "center";
     ctx.fillStyle = "#ffd166";
-    ctx.font = "bold 42px system-ui, sans-serif";
+    ctx.font = `bold ${Math.min(36, Math.floor(W / 13))}px system-ui, sans-serif`;
     ctx.fillText(over === "win" ? "WINNER WINNER CHICKEN DINNER!" : `You died — #${placement} place`,
                  W / 2, H / 2 - 20);
     ctx.fillStyle = "#fff";
     ctx.font = "20px system-ui, sans-serif";
     ctx.fillText(`Kills: ${player.kills}`, W / 2, H / 2 + 20);
-    ctx.fillText("Press R to play again", W / 2, H / 2 + 52);
+    ctx.fillText(isTouch ? "Tap R to play again" : "Press R to play again", W / 2, H / 2 + 52);
     ctx.textAlign = "left";
   }
 }
@@ -565,26 +632,13 @@ function draw() {
   drawHUD();
 }
 
-// ---------- INPUT ----------
+// ---------- INPUT: KEYBOARD / MOUSE ----------
 addEventListener("keydown", e => {
   keys[e.code] = true;
-  if (e.code === "KeyR") {
-    if (over) init();
-    else if (player.alive) reload(player);
-  } else if (e.code === "KeyF" && !over && player.alive) {
-    pickup();
-  } else if (e.code === "KeyQ" && !over && player.alive) {
-    if (player.meds > 0 && player.hp < 100) {
-      player.hp = Math.min(100, player.hp + MED_HEAL);
-      player.meds--;
-    }
-  } else if (/^Digit[1-3]$/.test(e.code) && !over && player.alive) {
-    const t = WEAPON_KEYS[Number(e.code.slice(5)) - 1];
-    if (player.owned[t] && player.weapon !== t) {
-      player.weapon = t;
-      player.reloading = 0;
-    }
-  }
+  if (e.code === "KeyR") act("reload");
+  else if (e.code === "KeyF") act("pickup");
+  else if (e.code === "KeyQ") act("heal");
+  else if (/^Digit[1-3]$/.test(e.code)) act("w" + e.code.slice(5));
 });
 addEventListener("keyup", e => { keys[e.code] = false; });
 addEventListener("blur", () => { for (const k in keys) keys[k] = false; shooting = false; });
@@ -592,6 +646,47 @@ cv.addEventListener("mousemove", e => { mouse.x = e.clientX; mouse.y = e.clientY
 cv.addEventListener("mousedown", e => { if (e.button === 0) shooting = true; });
 addEventListener("mouseup", e => { if (e.button === 0) shooting = false; });
 cv.addEventListener("contextmenu", e => e.preventDefault());
+
+// ---------- INPUT: TOUCH ----------
+const ui = document.getElementById("touch");
+if (isTouch) ui.style.display = "block";
+
+ui.addEventListener("pointerdown", e => {
+  if (e.target.closest("button")) return;   // let the buttons handle their own taps
+  e.preventDefault();
+  if (e.clientX < innerWidth / 2) {
+    if (joy.id === null) {
+      joy.id = e.pointerId; joy.active = true;
+      joy.ox = e.clientX; joy.oy = e.clientY; joy.x = 0; joy.y = 0;
+    }
+  } else if (touchAim.id === null) {
+    touchAim.id = e.pointerId; touchAim.active = true;
+    touchAim.angle = Math.atan2(e.clientY - innerHeight / 2, e.clientX - innerWidth / 2);
+  }
+});
+ui.addEventListener("pointermove", e => {
+  if (e.pointerId === joy.id) {
+    const R = 60;                                  // joystick radius in px
+    const dx = e.clientX - joy.ox, dy = e.clientY - joy.oy;
+    const d = Math.hypot(dx, dy);
+    const m = Math.min(1, d / R);
+    joy.x = d > 0 ? (dx / d) * m : 0;
+    joy.y = d > 0 ? (dy / d) * m : 0;
+  }
+  if (e.pointerId === touchAim.id) {
+    touchAim.angle = Math.atan2(e.clientY - innerHeight / 2, e.clientX - innerWidth / 2);
+  }
+});
+const endTouch = e => {
+  if (e.pointerId === joy.id) { joy.id = null; joy.active = false; joy.x = 0; joy.y = 0; }
+  if (e.pointerId === touchAim.id) { touchAim.id = null; touchAim.active = false; }
+};
+ui.addEventListener("pointerup", endTouch);
+ui.addEventListener("pointercancel", endTouch);
+ui.addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (b) act(b.dataset.act);
+});
 
 // ---------- LOOP ----------
 init();
