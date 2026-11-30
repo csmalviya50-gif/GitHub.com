@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Battle Royale</title>
+<!--
+  BATTLE ROYALE (2D, top-down). Single file, no libraries.
+  Open this file in a browser to play.
+
+  Controls:
+    W A S D      move
+    Mouse        aim
+    Left click   shoot (hold for auto-fire)
+    R            reload
+    F            pick up nearest item
+    Q            use medkit
+    1 2 3        switch weapon
+
+  Tunable settings are in the CONFIG block below the <script> tag.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #1b1b1b; overflow: hidden;
+               font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+"use strict";
+
+// ---------- CONFIG ----------
+const WORLD = 3000;               // map size (px)
+const BOTS = 29;                  // number of AI opponents
+const ITEM_COUNT = 160;           // loot spawned at start
+const OBSTACLE_COUNT = 90;        // rocks / buildings
+const PLAYER_SPEED = 230;         // px per second
+const BOT_SPEED = 150;
+const ZONE_START = 2100;          // starting safe-zone radius
+const ZONE_DPS = 4;               // damage per second outside the zone
+const ZONE_PHASES = [             // wait before shrink, target radius, shrink time
+  { wait: 25, to: 1000, shrink: 20 },
+  { wait: 25, to: 500,  shrink: 20 },
+  { wait: 20, to: 220,  shrink: 16 },
+  { wait: 15, to: 60,   shrink: 12 },
+];
+const WEAPONS = {
+  pistol:  { name: "Pistol",  dmg: 22, rate: 0.30, mag: 12, spread: 0.03, pellets: 1, speed: 1300, range: 700, color: "#ffd166" },
+  rifle:   { name: "Rifle",   dmg: 16, rate: 0.10, mag: 30, spread: 0.06, pellets: 1, speed: 1500, range: 900, color: "#06d6a0" },
+  shotgun: { name: "Shotgun", dmg: 12, rate: 0.85, mag: 6,  spread: 0.22, pellets: 6, speed: 1100, range: 380, color: "#ef476f" },
+};
+const WEAPON_KEYS = Object.keys(WEAPONS);
+const RELOAD_TIME = 1.4;
+const AMMO_PACK = 30;
+const MED_HEAL = 40;
+const MAX_MEDS = 5;
+
+// ---------- CANVAS ----------
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+function resize() { cv.width = innerWidth; cv.height = innerHeight; }
+addEventListener("resize", resize);
+resize();
+
+// ---------- HELPERS ----------
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function circleHitsRect(x, y, r, o) {
+  const cx = clamp(x, o.x, o.x + o.w), cy = clamp(y, o.y, o.y + o.h);
+  const dx = x - cx, dy = y - cy;
+  return dx * dx + dy * dy < r * r;
+}
+
+function pointInRect(x, y, o) {
+  return x > o.x && x < o.x + o.w && y > o.y && y < o.y + o.h;
+}
+
+// Push a circle entity out of a rectangle it overlaps.
+function pushOut(e, o) {
+  const cx = clamp(e.x, o.x, o.x + o.w), cy = clamp(e.y, o.y, o.y + o.h);
+  let dx = e.x - cx, dy = e.y - cy;
+  const d2 = dx * dx + dy * dy;
+  if (d2 >= e.r * e.r) return;
+  if (d2 === 0) {
+    // Center is inside the rectangle: move out through the nearest side.
+    const left = e.x - o.x, right = o.x + o.w - e.x;
+    const top = e.y - o.y, bottom = o.y + o.h - e.y;
+    const m = Math.min(left, right, top, bottom);
+    if (m === left) e.x = o.x - e.r;
+    else if (m === right) e.x = o.x + o.w + e.r;
+    else if (m === top) e.y = o.y - e.r;
+    else e.y = o.y + o.h + e.r;
+    return;
+  }
+  const d = Math.sqrt(d2), push = e.r - d;
+  e.x += (dx / d) * push;
+  e.y += (dy / d) * push;
+}
+
+// ---------- STATE ----------
+let obstacles, items, bullets, bots, player, ents, zone, feed, over, placement, clock, cam, mouse, shooting;
+mouse = { x: innerWidth / 2, y: innerHeight / 2 };
+const keys = {};
+
+function freeSpot(r) {
+  for (let i = 0; i < 500; i++) {
+    const x = rand(r + 50, WORLD - r - 50), y = rand(r + 50, WORLD - r - 50);
+    if (!obstacles.some(o => circleHitsRect(x, y, r + 4, o))) return { x, y };
+  }
+  return { x: WORLD / 2, y: WORLD / 2 };
+}
+
+function makeEntity(isPlayer, name) {
+  const p = freeSpot(16);
+  const e = {
+    x: p.x, y: p.y, r: 16, hp: 100, alive: true, isPlayer, name,
+    weapon: "pistol", owned: { pistol: true },
+    mag: { pistol: 12, rifle: 0, shotgun: 0 },
+    reserve: { pistol: 24, rifle: 0, shotgun: 0 },
+    cd: 0, reloading: 0, aim: 0, meds: 0, kills: 0, target: null, think: 0,
+  };
+  if (!isPlayer) {
+    // Bots start with one random gun.
+    const w = pick(WEAPON_KEYS);
+    e.weapon = w;
+    e.owned = { [w]: true };
+    e.mag = { pistol: 0, rifle: 0, shotgun: 0 };
+    e.mag[w] = WEAPONS[w].mag;
+    e.reserve = { pistol: 0, rifle: 0, shotgun: 0 };
+    e.reserve[w] = WEAPONS[w].mag * 2;
+  }
+  return e;
+}
+
+function spawnItem(x, y) {
+  const r = Math.random();
+  let it;
+  if (r < 0.3) it = { kind: "gun", type: pick(WEAPON_KEYS) };
+  else if (r < 0.7) it = { kind: "ammo", type: pick(WEAPON_KEYS) };
+  else it = { kind: "med" };
+  it.x = x; it.y = y;
+  items.push(it);
+}
+
+function init() {
+  obstacles = [];
+  for (let i = 0; i < OBSTACLE_COUNT; i++) {
+    const w = rand(60, 170), h = rand(60, 170);
+    obstacles.push({ x: rand(0, WORLD - w), y: rand(0, WORLD - h), w, h });
+  }
+  player = makeEntity(true, "You");
+  bots = [];
+  for (let i = 0; i < BOTS; i++) bots.push(makeEntity(false, "Bot " + (i + 1)));
+  ents = [player, ...bots];
+  items = [];
+  for (let i = 0; i < ITEM_COUNT; i++) {
+    const p = freeSpot(10);
+    spawnItem(p.x, p.y);
+  }
+  bullets = [];
+  feed = [];
+  over = null;
+  placement = 0;
+  clock = 0;
+  shooting = false;
+  cam = { x: player.x, y: player.y };
+  zone = { x: WORLD / 2, y: WORLD / 2, r: ZONE_START, phase: 0, state: "wait",
+           t: ZONE_PHASES[0].wait, from: ZONE_START, to: ZONE_START, dur: 0 };
+}
+
+// ---------- COMBAT ----------
+function aliveCount() { return ents.filter(e => e.alive).length; }
+
+function reload(e) {
+  const w = WEAPONS[e.weapon];
+  if (!e.alive || e.reloading > 0) return;
+  if (e.mag[e.weapon] >= w.mag || e.reserve[e.weapon] <= 0) return;
+  e.reloading = RELOAD_TIME;
+}
+
+function finishReload(e) {
+  const t = e.weapon, w = WEAPONS[t];
+  const take = Math.min(w.mag - e.mag[t], e.reserve[t]);
+  e.mag[t] += take;
+  e.reserve[t] -= take;
+}
+
+function shoot(e, ang) {
+  if (!e.alive || e.cd > 0 || e.reloading > 0) return;
+  const w = WEAPONS[e.weapon];
+  if (e.mag[e.weapon] <= 0) { reload(e); return; }
+  e.mag[e.weapon]--;
+  e.cd = w.rate;
+  for (let i = 0; i < w.pellets; i++) {
+    const a = ang + rand(-w.spread, w.spread);
+    bullets.push({
+      x: e.x + Math.cos(ang) * (e.r + 6), y: e.y + Math.sin(ang) * (e.r + 6),
+      vx: Math.cos(a) * w.speed, vy: Math.sin(a) * w.speed,
+      traveled: 0, range: w.range, dmg: w.dmg, owner: e, color: w.color,
+    });
+  }
+}
+
+function kill(e, killer) {
+  if (!e.alive) return;
+  const placeNow = aliveCount();   // placement = how many were alive when this one fell
+  e.alive = false;
+  e.hp = 0;
+  feed.push({ text: `${killer ? killer.name : "Zone"}  ➜  ${e.name}`, t: clock });
+  if (killer) killer.kills++;
+  // Drop some loot where the entity died.
+  for (let i = 0; i < 2; i++) spawnItem(e.x + rand(-10, 10), e.y + rand(-10, 10));
+  if (e.isPlayer) { over = "lose"; placement = placeNow; }
+}
+
+function moveEntity(e, dx, dy) {
+  e.x += dx;
+  for (const o of obstacles) pushOut(e, o);
+  e.y += dy;
+  for (const o of obstacles) pushOut(e, o);
+  e.x = clamp(e.x, e.r, WORLD - e.r);
+  e.y = clamp(e.y, e.r, WORLD - e.r);
+}
+
+function tickEntity(e, dt) {
+  if (e.cd > 0) e.cd -= dt;
+  if (e.reloading > 0) {
+    e.reloading -= dt;
+    if (e.reloading <= 0) { e.reloading = 0; finishReload(e); }
+  }
+}
+
+// ---------- ITEMS ----------
+function pickup() {
+  let best = -1, bd = 50;
+  items.forEach((it, i) => {
+    const d = dist(player, it);
+    if (d < bd) { bd = d; best = i; }
+  });
+  if (best < 0) return;
+  const it = items[best];
+  if (it.kind === "med") {
+    if (player.meds >= MAX_MEDS) return;
+    player.meds++;
+  } else if (it.kind === "ammo") {
+    player.reserve[it.type] += AMMO_PACK;
+  } else { // gun
+    const w = WEAPONS[it.type];
+    if (!player.owned[it.type]) {
+      player.owned[it.type] = true;
+      player.mag[it.type] = w.mag;
+      player.weapon = it.type;
+      player.reloading = 0;
+    }
+    player.reserve[it.type] += w.mag;
+  }
+  items.splice(best, 1);
+}
+
+// ---------- ZONE ----------
+function updateZone(dt) {
+  if (zone.phase >= ZONE_PHASES.length) return;
+  const ph = ZONE_PHASES[zone.phase];
+  zone.t -= dt;
+  if (zone.state === "wait") {
+    if (zone.t <= 0) {
+      zone.state = "shrink";
+      zone.from = zone.r;
+      zone.to = ph.to;
+      zone.dur = ph.shrink;
+      zone.t = zone.dur;
+    }
+  } else {
+    const p = 1 - Math.max(0, zone.t) / zone.dur;
+    zone.r = zone.from + (zone.to - zone.from) * p;
+    if (zone.t <= 0) {
+      zone.r = zone.to;
+      zone.state = "wait";
+      zone.phase++;
+      if (zone.phase < ZONE_PHASES.length) zone.t = ZONE_PHASES[zone.phase].wait;
+    }
+  }
+}
+
+// ---------- BOT AI ----------
+function nearestEnemy(b, maxD) {
+  let best = null, bd = maxD;
+  for (const o of ents) {
+    if (o === b || !o.alive) continue;
+    const d = dist(b, o);
+    if (d < bd) { bd = d; best = o; }
+  }
+  return best;
+}
+
+function pickBotTarget(b) {
+  // Wander to a random point inside the current zone.
+  const a = rand(0, Math.PI * 2), d = zone.r * 0.8 * Math.sqrt(Math.random());
+  b.target = { x: zone.x + Math.cos(a) * d, y: zone.y + Math.sin(a) * d };
+  b.think = rand(2, 4);
+}
+
+function botAI(b, dt) {
+  b.think -= dt;
+  if (!b.target || b.think <= 0 || dist(b, b.target) < 20) pickBotTarget(b);
+  const dx = b.target.x - b.x, dy = b.target.y - b.y;
+  const d = Math.hypot(dx, dy);
+  if (d > 1) moveEntity(b, (dx / d) * BOT_SPEED * dt, (dy / d) * BOT_SPEED * dt);
+
+  const w = WEAPONS[b.weapon];
+  const en = nearestEnemy(b, Math.min(w.range * 0.95, 650));
+  if (en) {
+    b.aim = Math.atan2(en.y - b.y, en.x - b.x) + rand(-0.14, 0.14);
+    shoot(b, b.aim);
+  } else if (b.mag[b.weapon] === 0) {
+    reload(b);
+  }
+}
+
+// ---------- UPDATE ----------
+function update(dt) {
+  if (over) return;
+  clock += dt;
+
+  // Player aim: convert mouse screen position to world position.
+  const wx = mouse.x - cv.width / 2 + player.x;
+  const wy = mouse.y - cv.height / 2 + player.y;
+  player.aim = Math.atan2(wy - player.y, wx - player.x);
+
+  for (const e of ents) if (e.alive) tickEntity(e, dt);
+
+  if (player.alive) {
+    const dx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+    const dy = (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0);
+    const len = Math.hypot(dx, dy);
+    if (len > 0) moveEntity(player, (dx / len) * PLAYER_SPEED * dt, (dy / len) * PLAYER_SPEED * dt);
+    if (shooting) shoot(player, player.aim);
+    cam.x = player.x;
+    cam.y = player.y;
+  }
+
+  for (const b of bots) if (b.alive) botAI(b, dt);
+
+  // Bullets: move, hit walls or entities.
+  bullets = bullets.filter(b => {
+    const sx = b.vx * dt, sy = b.vy * dt;
+    b.x += sx; b.y += sy;
+    b.traveled += Math.hypot(sx, sy);
+    let gone = b.traveled > b.range || b.x < 0 || b.y < 0 || b.x > WORLD || b.y > WORLD
+            || obstacles.some(o => pointInRect(b.x, b.y, o));
+    if (!gone) {
+      for (const e of ents) {
+        if (!e.alive || e === b.owner) continue;
+        const ddx = e.x - b.x, ddy = e.y - b.y;
+        if (ddx * ddx + ddy * ddy < e.r * e.r) {
+          e.hp -= b.dmg;
+          gone = true;
+          if (e.hp <= 0) kill(e, b.owner);
+          break;
+        }
+      }
+    }
+    return !gone;
+  });
+
+  updateZone(dt);
+  for (const e of ents) {
+    if (e.alive && dist(e, zone) > zone.r) {
+      e.hp -= ZONE_DPS * dt;
+      if (e.hp <= 0) kill(e, null);
+    }
+  }
+
+  if (!over && player.alive && aliveCount() === 1) { over = "win"; placement = 1; }
+  feed = feed.filter(f => clock - f.t < 6);
+}
+
+// ---------- DRAW ----------
+function drawWorld() {
+  ctx.fillStyle = "#4a7c3a";
+  ctx.fillRect(0, 0, WORLD, WORLD);
+
+  ctx.strokeStyle = "rgba(0,0,0,0.07)";
+  ctx.lineWidth = 1;
+  for (let g = 0; g <= WORLD; g += 150) {
+    ctx.beginPath(); ctx.moveTo(g, 0); ctx.lineTo(g, WORLD); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, g); ctx.lineTo(WORLD, g); ctx.stroke();
+  }
+
+  for (const o of obstacles) {
+    ctx.fillStyle = "#6d5a45";
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    ctx.strokeStyle = "#3d3126";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(o.x, o.y, o.w, o.h);
+  }
+
+  ctx.font = "bold 11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const it of items) {
+    let col, label;
+    if (it.kind === "gun") { col = WEAPONS[it.type].color; label = it.type[0].toUpperCase(); }
+    else if (it.kind === "ammo") { col = "#ffe066"; label = "A"; }
+    else { col = "#ff4d6d"; label = "+"; }
+    ctx.beginPath();
+    ctx.arc(it.x, it.y, 9, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+    ctx.strokeStyle = "#111";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = "#000";
+    ctx.fillText(label, it.x, it.y + 0.5);
+  }
+
+  // Danger zone: purple tint everywhere outside the safe circle.
+  ctx.beginPath();
+  ctx.rect(-500, -500, WORLD + 1000, WORLD + 1000);
+  ctx.moveTo(zone.x + zone.r, zone.y);
+  ctx.arc(zone.x, zone.y, zone.r, 0, Math.PI * 2, true);
+  ctx.fillStyle = "rgba(90,0,140,0.35)";
+  ctx.fill("evenodd");
+  ctx.beginPath();
+  ctx.arc(zone.x, zone.y, zone.r, 0, Math.PI * 2);
+  ctx.strokeStyle = "#4cc9f0";
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  for (const b of bullets) {
+    ctx.beginPath();
+    ctx.moveTo(b.x - b.vx * 0.03, b.y - b.vy * 0.03);
+    ctx.lineTo(b.x, b.y);
+    ctx.strokeStyle = b.color;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  for (const e of ents) {
+    if (!e.alive) continue;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
+    ctx.fillStyle = e.isPlayer ? "#4cc9f0" : "#e76f51";
+    ctx.fill();
+    ctx.strokeStyle = "#111";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // Gun barrel
+    ctx.beginPath();
+    ctx.moveTo(e.x + Math.cos(e.aim) * e.r, e.y + Math.sin(e.aim) * e.r);
+    ctx.lineTo(e.x + Math.cos(e.aim) * (e.r + 12), e.y + Math.sin(e.aim) * (e.r + 12));
+    ctx.strokeStyle = "#222";
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    // Health bar
+    ctx.fillStyle = "#000";
+    ctx.fillRect(e.x - 16, e.y - e.r - 9, 32, 5);
+    ctx.fillStyle = e.hp > 50 ? "#06d6a0" : e.hp > 25 ? "#ffd166" : "#ef476f";
+    ctx.fillRect(e.x - 16, e.y - e.r - 9, 32 * clamp(e.hp, 0, 100) / 100, 5);
+  }
+}
+
+function panel(x, y, w, h) {
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  ctx.fillRect(x, y, w, h);
+}
+
+function drawHUD() {
+  const W = cv.width, H = cv.height, pad = 12;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.font = "14px system-ui, sans-serif";
+
+  // Top-left: alive, kills, zone status
+  panel(pad, pad, 240, 74);
+  ctx.fillStyle = "#fff";
+  ctx.fillText(`Alive: ${aliveCount()}     Kills: ${player.kills}`, pad + 10, pad + 22);
+  let zt;
+  if (zone.phase >= ZONE_PHASES.length) zt = "Final zone";
+  else if (zone.state === "wait") zt = `Zone closes in ${Math.ceil(zone.t)}s`;
+  else zt = `Zone shrinking (${Math.ceil(zone.t)}s)`;
+  ctx.fillText(zt, pad + 10, pad + 44);
+  ctx.fillText(`Zone radius: ${Math.round(zone.r)}`, pad + 10, pad + 64);
+
+  // Bottom-left: HP, weapon, meds
+  const bx = pad, by = H - 110;
+  panel(bx, by, 260, 98);
+  ctx.fillStyle = "#222";
+  ctx.fillRect(bx + 10, by + 12, 240, 14);
+  ctx.fillStyle = player.hp > 50 ? "#06d6a0" : player.hp > 25 ? "#ffd166" : "#ef476f";
+  ctx.fillRect(bx + 10, by + 12, 240 * clamp(player.hp, 0, 100) / 100, 14);
+  ctx.fillStyle = "#fff";
+  ctx.fillText(`HP ${Math.ceil(Math.max(0, player.hp))}`, bx + 10, by + 46);
+  const w = WEAPONS[player.weapon];
+  ctx.fillText(`${w.name}   ${player.mag[player.weapon]} / ${player.reserve[player.weapon]}` +
+               (player.reloading > 0 ? "  (reloading)" : ""), bx + 10, by + 68);
+  ctx.fillText(`Medkits: ${player.meds}  (Q)`, bx + 10, by + 88);
+
+  // Top-right: kill feed
+  ctx.textAlign = "right";
+  feed.slice(-5).forEach((f, i) => {
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    const tw = ctx.measureText(f.text).width;
+    ctx.fillRect(W - pad - tw - 16, pad + i * 24, tw + 16, 20);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(f.text, W - pad - 8, pad + 15 + i * 24);
+  });
+  ctx.textAlign = "left";
+
+  // Bottom-right: minimap
+  const MM = 160, mx = W - MM - pad, my = H - MM - pad, s = MM / WORLD;
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  ctx.fillRect(mx, my, MM, MM);
+  ctx.beginPath();
+  ctx.arc(mx + zone.x * s, my + zone.y * s, zone.r * s, 0, Math.PI * 2);
+  ctx.strokeStyle = "#4cc9f0";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = "#e76f51";
+  for (const b of bots) if (b.alive) ctx.fillRect(mx + b.x * s - 1.5, my + b.y * s - 1.5, 3, 3);
+  if (player.alive) {
+    ctx.beginPath();
+    ctx.arc(mx + player.x * s, my + player.y * s, 4, 0, Math.PI * 2);
+    ctx.fillStyle = "#4cc9f0";
+    ctx.fill();
+  }
+
+  // Crosshair
+  ctx.beginPath();
+  ctx.arc(mouse.x, mouse.y, 7, 0, Math.PI * 2);
+  ctx.strokeStyle = "rgba(255,255,255,0.9)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // End screen
+  if (over) {
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffd166";
+    ctx.font = "bold 42px system-ui, sans-serif";
+    ctx.fillText(over === "win" ? "WINNER WINNER CHICKEN DINNER!" : `You died — #${placement} place`,
+                 W / 2, H / 2 - 20);
+    ctx.fillStyle = "#fff";
+    ctx.font = "20px system-ui, sans-serif";
+    ctx.fillText(`Kills: ${player.kills}`, W / 2, H / 2 + 20);
+    ctx.fillText("Press R to play again", W / 2, H / 2 + 52);
+    ctx.textAlign = "left";
+  }
+}
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#1b1b1b";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.save();
+  ctx.translate(cv.width / 2 - cam.x, cv.height / 2 - cam.y);
+  drawWorld();
+  ctx.restore();
+  drawHUD();
+}
+
+// ---------- INPUT ----------
+addEventListener("keydown", e => {
+  keys[e.code] = true;
+  if (e.code === "KeyR") {
+    if (over) init();
+    else if (player.alive) reload(player);
+  } else if (e.code === "KeyF" && !over && player.alive) {
+    pickup();
+  } else if (e.code === "KeyQ" && !over && player.alive) {
+    if (player.meds > 0 && player.hp < 100) {
+      player.hp = Math.min(100, player.hp + MED_HEAL);
+      player.meds--;
+    }
+  } else if (/^Digit[1-3]$/.test(e.code) && !over && player.alive) {
+    const t = WEAPON_KEYS[Number(e.code.slice(5)) - 1];
+    if (player.owned[t] && player.weapon !== t) {
+      player.weapon = t;
+      player.reloading = 0;
+    }
+  }
+});
+addEventListener("keyup", e => { keys[e.code] = false; });
+addEventListener("blur", () => { for (const k in keys) keys[k] = false; shooting = false; });
+cv.addEventListener("mousemove", e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+cv.addEventListener("mousedown", e => { if (e.button === 0) shooting = true; });
+addEventListener("mouseup", e => { if (e.button === 0) shooting = false; });
+cv.addEventListener("contextmenu", e => e.preventDefault());
+
+// ---------- LOOP ----------
+init();
+let last = performance.now();
+function frame(t) {
+  const dt = Math.min(0.05, (t - last) / 1000);
+  last = t;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Small hook for automated testing.
+window.__battleRoyale = {
+  step(seconds) { for (let t = 0; t < seconds; t += 1 / 60) update(1 / 60); },
+  state() {
+    return { alive: player.alive, hp: player.hp, aliveCount: aliveCount(),
+             kills: player.kills, over, zoneR: zone.r, phase: zone.phase };
+  },
+};
+})();
+</script>
+</body>
+</html>
