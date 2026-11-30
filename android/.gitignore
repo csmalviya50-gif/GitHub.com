@@ -5,5 +5,9 @@ local.properties
 .idea/
 .DS_Store
 captures/
+# Signing secrets: never commit these
+keystore.properties
+*.jks
+*.keystore
 .externalNativeBuild/
 .cxx/
